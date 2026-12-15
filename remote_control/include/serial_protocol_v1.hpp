@@ -40,7 +40,7 @@ struct Frame {
 };
 
 struct CommandVelocity {
-    std::int16_t vx_mm_s = 0;
+    std::int16_t vx_mm_s = 0;   
     std::int16_t vy_mm_s = 0;
     std::int16_t yaw_mrad_s = 0;
 };

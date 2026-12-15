@@ -12,10 +12,52 @@
 #include <poll.h>
 #include <stdexcept>
 #include <string>
+#include <streambuf>
 #include <thread>
+#include <termios.h>
 #include <time.h>
+#include <unistd.h>
 
 namespace {
+// Explicit CRLF survives sudo's PTY and tee even when the outer SSH terminal
+// has OPOST/ONLCR disabled. It also covers all startup/error messages.
+class TerminalLines : public std::streambuf {
+public:
+    explicit TerminalLines(std::streambuf* destination) : destination_(destination) {}
+protected:
+    int_type overflow(int_type ch) override {
+        if (traits_type::eq_int_type(ch, traits_type::eof()))
+            return traits_type::not_eof(ch);
+        if (traits_type::to_char_type(ch) == '\n' &&
+            traits_type::eq_int_type(destination_->sputc('\r'), traits_type::eof()))
+            return traits_type::eof();
+        return destination_->sputc(traits_type::to_char_type(ch));
+    }
+    int sync() override { return destination_->pubsync(); }
+private:
+    std::streambuf* destination_;
+};
+
+class OutputLines {
+public:
+    OutputLines() : out_(std::cout.rdbuf()), err_(std::cerr.rdbuf()),
+                    out_lines_(out_), err_lines_(err_) {
+        std::cout.rdbuf(&out_lines_);
+        std::cerr.rdbuf(&err_lines_);
+    }
+    ~OutputLines() {
+        std::cout.flush();
+        std::cerr.flush();
+        std::cout.rdbuf(out_);
+        std::cerr.rdbuf(err_);
+    }
+private:
+    std::streambuf* out_;
+    std::streambuf* err_;
+    TerminalLines out_lines_;
+    TerminalLines err_lines_;
+};
+
 std::atomic<bool> running{true};
 void signalHandler(int) { running.store(false, std::memory_order_release); }
 
@@ -59,6 +101,24 @@ uint64_t monotonicNowNs()
 
 int main(int argc, char** argv)
 {
+    OutputLines output_lines;
+    // Hardware-free output probe for PTY/tee regression checks.
+    if (argc == 2 && std::string(argv[1]) == "--output-preview") {
+        std::cout << "sec=1 bus_hz={500.0}\n"
+                  << "ID=0 FL_H MErr=0 tempC=26 total=500 ok=490\n"
+                  << "  short=1 timeout=0 proto=9 crc=9 wrong_id=0\n"
+                  << "  window_loss=2.00% total_loss=2.00% max_age_ms=4.00\n"
+                  << "  max_streak=1 max_tx_ms=2.00\n";
+        std::cerr << "[PREVIEW] no hardware opened\n";
+        return 0;
+    }
+    // stdin仍连接SSH终端时，即使stdout经tee转发也恢复标准换行。
+    // 旧raw终端状态会使LF只下移、不回到行首，形成阶梯状输出。
+    termios terminal{};
+    if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &terminal) == 0) {
+        terminal.c_oflag |= OPOST | ONLCR;
+        tcsetattr(STDIN_FILENO, TCSANOW, &terminal);
+    }
     int duration_sec = 30;
     int selected_motor = -1;
     int selected_bus = -1;
@@ -181,8 +241,7 @@ int main(int argc, char** argv)
                 if (b) std::cout << ",";
                 std::cout << std::fixed << std::setprecision(1) << controller.bus(b).getActualHz();
             }
-            std::cout << "}\n ID name MErr tempC   total      ok   short timeout proto crc wrong_id"
-                         " window_loss total_loss max_age_ms max_streak max_tx_ms\n";
+            std::cout << "}\n";
 
             for (int id = 0; id < 12; ++id) {
                 if (!active[id]) continue;
@@ -195,23 +254,20 @@ int main(int argc, char** argv)
                     ? 100.0 * (window_total - window_ok) / window_total : 100.0;
                 const double total_loss = s.transaction_count > 0
                     ? 100.0 * (s.transaction_count - s.success_count) / s.transaction_count : 100.0;
-                std::cout << std::setw(3) << id << " " << std::setw(5) << kNames[id]
-                          << " " << std::setw(4) << s.merror
-                          << " " << std::setw(5) << s.temp
-                          << " " << std::setw(7) << s.transaction_count
-                          << " " << std::setw(7) << s.success_count
-                          << " " << std::setw(7) << s.short_frame_count
-                          << " " << std::setw(7) << s.receive_timeout_count
-                          << " " << std::setw(7) << s.protocol_failure_count
-                          << " " << std::setw(5) << s.crc_failure_count
-                          << " " << std::setw(8) << s.wrong_id_count
-                          << " " << std::setw(10) << std::setprecision(3) << window_loss << "%"
-                          << " " << std::setw(9) << total_loss << "%"
-                          << " " << std::setw(10) << std::setprecision(2)
-                          << max_feedback_age_ns[id] * 1e-6
-                          << " " << std::setw(10) << max_consecutive_failures[id]
-                          << " " << std::setw(9) << std::setprecision(2)
-                          << s.max_transaction_duration_ns * 1e-6
+                std::cout << "ID=" << id << " " << kNames[id]
+                          << " MErr=" << s.merror << " tempC=" << s.temp
+                          << " total=" << s.transaction_count
+                          << " ok=" << s.success_count << "\n"
+                          << "  short=" << s.short_frame_count
+                          << " timeout=" << s.receive_timeout_count
+                          << " proto=" << s.protocol_failure_count
+                          << " crc=" << s.crc_failure_count
+                          << " wrong_id=" << s.wrong_id_count << "\n"
+                          << "  window_loss=" << std::setprecision(2) << window_loss
+                          << "% total_loss=" << total_loss
+                          << "% max_age_ms=" << max_feedback_age_ns[id] * 1e-6
+                          << "\n  max_streak=" << max_consecutive_failures[id]
+                          << " max_tx_ms=" << s.max_transaction_duration_ns * 1e-6
                           << "\n";
                 last_total[id] = s.transaction_count;
                 last_success[id] = s.success_count;
